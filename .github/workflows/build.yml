@@ -1,0 +1,30 @@
+name: Build framework
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip source
+        run: unzip -o ChromaAppleEnhancer*.zip
+      - name: Generate project
+        run: |
+          brew install xcodegen
+          cd ChromaAppleEnhancer && xcodegen generate
+      - name: Build
+        run: |
+          cd ChromaAppleEnhancer
+          xcodebuild -scheme ChromaAppleEnhancer -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Package
+        run: |
+          cd ChromaAppleEnhancer/build/Build/Products/Release-iphoneos
+          zip -ry "$GITHUB_WORKSPACE/framework.zip" ChromaAppleEnhancer.framework
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ChromaAppleEnhancer
+          path: framework.zip

@@ -11,14 +11,16 @@ workflows:
           include: true
           source: true
     scripts:
-      - name: Unpack project zip (if pushed as zip)
+      - name: Unpack newest project zip
         script: |
-          if [ ! -f "ChromaAppleEnhancer/project.yml" ]; then
-            ZIP=$(ls -t ChromaAppleEnhancer_Xcode_*.zip 2>/dev/null | head -n 1)
-            if [ -n "$ZIP" ]; then
-              echo "Unpacking $ZIP"
-              unzip -o "$ZIP" -d .
-            fi
+          ZIP=$(ls -t *.zip 2>/dev/null | head -n 1)
+          if [ -n "$ZIP" ]; then
+            echo "Unpacking $ZIP"
+            rm -rf ChromaAppleEnhancer
+            unzip -o "$ZIP" -d .
+          elif [ ! -f "ChromaAppleEnhancer/project.yml" ]; then
+            echo "No .zip found and ChromaAppleEnhancer/project.yml is missing"
+            exit 1
           fi
       - name: Install XcodeGen
         script: |

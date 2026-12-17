@@ -1,0 +1,50 @@
+workflows:
+  build-chroma-dylib:
+    name: Build ChromaAppleEnhancer.dylib
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    scripts:
+      - name: Unpack project zip (if pushed as zip)
+        script: |
+          if [ ! -f "ChromaAppleEnhancer/project.yml" ]; then
+            ZIP=$(ls -t ChromaAppleEnhancer_Xcode_*.zip 2>/dev/null | head -n 1)
+            if [ -n "$ZIP" ]; then
+              echo "Unpacking $ZIP"
+              unzip -o "$ZIP" -d .
+            fi
+          fi
+      - name: Install XcodeGen
+        script: |
+          command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          cd ChromaAppleEnhancer
+          xcodegen generate
+      - name: Build arm64 Release framework
+        script: |
+          cd ChromaAppleEnhancer
+          xcodebuild \
+            -project ChromaAppleEnhancer.xcodeproj \
+            -scheme ChromaAppleEnhancer \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=YES \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build
+      - name: Extract and patch LC_ID_DYLIB
+        script: |
+          mkdir -p out
+          cp ChromaAppleEnhancer/build/ChromaAppleEnhancer.framework/ChromaAppleEnhancer out/ChromaAppleEnhancer.dylib
+          install_name_tool -id "@rpath/ChromaAppleEnhancer.dylib" out/ChromaAppleEnhancer.dylib
+          otool -D out/ChromaAppleEnhancer.dylib
+    artifacts:
+      - out/ChromaAppleEnhancer.dylib

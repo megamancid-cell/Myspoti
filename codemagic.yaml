@@ -9,7 +9,6 @@ workflows:
       - name: Install build tools (make, ldid)
         script: |
           brew install make ldid || true
-          command -v gmake >/dev/null 2>&1 && ln -sf "$(command -v gmake)" /usr/local/bin/make || true
       - name: Clone Theos
         script: |
           export THEOS="$CM_BUILD_DIR/theos"
@@ -19,7 +18,9 @@ workflows:
       - name: Build Retrine (runtime swizzling, no Substrate)
         script: |
           set -euo pipefail
+          export PATH="/opt/homebrew/opt/make/libexec/gnubin:/usr/local/opt/make/libexec/gnubin:$PATH"
           export THEOS="$CM_BUILD_DIR/theos"
+          echo "Using make: $(which make) ($(make --version | head -n 1))"
           if [ ! -d "$CM_BUILD_DIR/tweak" ]; then
             rm -rf "$CM_BUILD_DIR/retrine_src"
             git clone --depth 1 https://github.com/oneulddu/Retrine.git "$CM_BUILD_DIR/retrine_src"

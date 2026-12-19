@@ -1,39 +1,42 @@
 workflows:
-  retrine-dylib:
-    name: Build Retrine spotifyglass.dylib
+  build_retrine_fork:
+    name: Build Retrine Fork (spotifyglass.dylib)
+    max_build_duration: 60
     instance_type: mac_mini_m2
-    max_build_duration: 30
     environment:
       xcode: latest
     scripts:
-      - name: Install build tools (make, ldid)
+      - name: Unpack Retrine fork zip
         script: |
-          brew install make ldid || true
-      - name: Clone Theos
-        script: |
-          export THEOS="$CM_BUILD_DIR/theos"
-          rm -rf "$THEOS"
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "$THEOS"
-          echo "THEOS=$THEOS" >> "$CM_ENV"
-      - name: Build Retrine (runtime swizzling, no Substrate)
-        script: |
-          set -euo pipefail
-          export PATH="/opt/homebrew/opt/make/libexec/gnubin:/usr/local/opt/make/libexec/gnubin:$PATH"
-          export THEOS="$CM_BUILD_DIR/theos"
-          echo "Using make: $(which make) ($(make --version | head -n 1))"
-          if [ ! -d "$CM_BUILD_DIR/tweak" ]; then
-            rm -rf "$CM_BUILD_DIR/retrine_src"
-            git clone --depth 1 https://github.com/oneulddu/Retrine.git "$CM_BUILD_DIR/retrine_src"
-            cd "$CM_BUILD_DIR/retrine_src/tweak"
-          else
-            cd "$CM_BUILD_DIR/tweak"
+          set -e
+          ZIP="$(ls -t "$CM_BUILD_DIR"/Retrine_Fork*.zip | head -n 1)"
+          if [ -z "$ZIP" ]; then
+            echo "ERROR: No Retrine_Fork*.zip found in repo root"
+            exit 1
           fi
+          echo "Unpacking $ZIP"
+          rm -rf "$CM_BUILD_DIR/src"
+          mkdir -p "$CM_BUILD_DIR/src"
+          unzip -q -o "$ZIP" -d "$CM_BUILD_DIR/src"
+      - name: Install build tools & Theos
+        script: |
+          set -e
+          brew install make ldid || true
+          export PATH="/opt/homebrew/opt/make/libexec/gnubin:/usr/local/opt/make/libexec/gnubin:$PATH"
+          if [ ! -d "$CM_BUILD_DIR/theos" ]; then
+            git clone --depth 1 --recursive https://github.com/theos/theos.git "$CM_BUILD_DIR/theos"
+          fi
+      - name: Build spotifyglass.dylib
+        script: |
+          set -e
+          export THEOS="$CM_BUILD_DIR/theos"
+          export PATH="/opt/homebrew/opt/make/libexec/gnubin:/usr/local/opt/make/libexec/gnubin:$PATH"
+          cd "$CM_BUILD_DIR/src/tweak"
           make -j"$(sysctl -n hw.ncpu)" CLOVER=0 WIREGUARD=0 FINALPACKAGE=1
           mkdir -p "$CM_BUILD_DIR/out"
-          DYLIB="$(find .theos/obj -name 'spotifyglass.dylib' -type f | head -n 1)"
+          DYLIB="$(find "$CM_BUILD_DIR/src/tweak/.theos" -name 'spotifyglass.dylib' -type f | head -n 1)"
           if [ -z "$DYLIB" ]; then
-            echo "ERROR: spotifyglass.dylib not found!"
-            find .theos -maxdepth 5 -ls
+            echo "ERROR: spotifyglass.dylib not found after build"
             exit 1
           fi
           cp "$DYLIB" "$CM_BUILD_DIR/out/spotifyglass.dylib"

@@ -400,49 +400,16 @@ def build_scnet_parts(
     num_patched = patch_scnet_feature_conversion(sep_net)
     print(f"Patched {num_patched} FeatureConversion module(s) with real-valued MatMul DFT.")
 
-    # Locate the repeating dual-path layer list inside separation_net.
-    # starrytong/SCNet SeparationNet uses `dp_modules` + paired `feature_conversion`.
-    class PairedSepLayer(nn.Module):
-        def __init__(self, dp_mod, fc_mod=None):
-            super().__init__()
-            self.dp = dp_mod
-            self.fc = fc_mod
-
-        def forward(self, x):
-            x = self.dp(x)
-            if self.fc is not None:
-                x = self.fc(x)
-            return x
-
-    dp_mods = getattr(sep_net, "dp_modules", None)
-    fc_mods = getattr(sep_net, "feature_conversion", None)
+    # Locate the repeating dual-path layer list inside separation_net
     sep_layers = None
-    if isinstance(dp_mods, (nn.ModuleList, list)) and len(dp_mods) >= 3:
-        if isinstance(fc_mods, (nn.ModuleList, list)) and len(fc_mods) == len(dp_mods):
-            print(f"Found SeparationNet.dp_modules ({len(dp_mods)}) + feature_conversion ({len(fc_mods)}).")
-            sep_layers = [PairedSepLayer(d, f) for d, f in zip(dp_mods, fc_mods)]
-        else:
-            print(f"Found SeparationNet.dp_modules ({len(dp_mods)}).")
-            sep_layers = list(dp_mods)
-    else:
-        for attr_name in ("layers", "dp_layers", "blocks"):
-            candidate = getattr(sep_net, attr_name, None)
-            if candidate is not None and isinstance(candidate, (nn.ModuleList, list)) and len(candidate) >= 3:
-                print(f"Found SeparationNet.{attr_name} ({len(candidate)}).")
-                sep_layers = list(candidate)
-                break
-        if sep_layers is None:
-            for attr_name, child in sep_net.named_children():
-                if isinstance(child, nn.ModuleList) and len(child) >= 3:
-                    print(f"Found SeparationNet.{attr_name} ({len(child)}) via scan.")
-                    sep_layers = list(child)
-                    break
-
+    for attr_name in ("layers", "dp_layers", "blocks"):
+        candidate = getattr(sep_net, attr_name, None)
+        if candidate is not None and isinstance(candidate, (nn.ModuleList, list)) and len(candidate) >= 3:
+            sep_layers = list(candidate)
+            break
     if sep_layers is None:
-        attrs = [f"{k}:{type(v).__name__}" for k, v in sep_net.named_children()]
         raise RuntimeError(
-            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__}). "
-            f"Children: {attrs}"
+            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__})."
         )
 
     n_layers = len(sep_layers)
@@ -588,7 +555,28 @@ def export_and_compile_parts(
     min_ios: str = "16.0",
 ) -> List[Path]:
     import coremltools as ct
+    import numpy as np
     import torch
+
+    # Work around coremltools TypeError: 'only 0-dimensional arrays can be converted to Python scalars'
+    # when aten::Int / _cast receives a 1-element 1D ndarray instead of a 0-D scalar.
+    try:
+        from coremltools.converters.mil import Builder as _ct_mb
+        from coremltools.converters.mil.frontend.torch import ops as _ct_torch_ops
+        if not getattr(_ct_torch_ops, "_retrine_cast_patched", False):
+            _orig_ct_cast = _ct_torch_ops._cast
+            def _patched_ct_cast(context, node, dtype, dtype_name):
+                inputs = _ct_torch_ops._get_inputs(context, node, expected=1)
+                x = inputs[0]
+                if x.val is not None and isinstance(x.val, np.ndarray) and x.val.ndim > 0 and x.val.size == 1:
+                    res = _ct_mb.const(val=dtype(x.val.item()), name=node.name)
+                    context.add(res)
+                    return
+                return _orig_ct_cast(context, node, dtype, dtype_name)
+            _ct_torch_ops._cast = _patched_ct_cast
+            _ct_torch_ops._retrine_cast_patched = True
+    except Exception as _patch_err:
+        print(f"Warning: could not install coremltools _cast patch: {_patch_err}")
 
     model_dir = work_dir / "model"
     model_dir.mkdir(parents=True, exist_ok=True)

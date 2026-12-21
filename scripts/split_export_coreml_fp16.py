@@ -621,7 +621,7 @@ def export_and_compile_parts(
 
         module.eval()
         with torch.no_grad():
-            traced = torch.jit.trace(module, in_tensors if len(in_tensors) > 1 else in_tensors[0])
+            traced = torch.jit.trace(module, in_tensors if len(in_tensors) > 1 else in_tensors[0], check_trace=False)
             raw_out = module(*in_tensors)
 
         if isinstance(raw_out, tuple):

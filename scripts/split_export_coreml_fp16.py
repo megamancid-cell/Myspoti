@@ -155,6 +155,7 @@ class RealDFTConverter:
             self._cache[key] = make_dft_bases(n, device=device, dtype=dtype)
         return self._cache[key]
 
+    @staticmethod
     def _move_dim(t, src: int, dst: int):
         ndim = t.ndim
         src = src % ndim
@@ -172,9 +173,9 @@ class RealDFTConverter:
         dim = dim if dim >= 0 else x.ndim + dim
         n = x.shape[dim]
         cos_mat, sin_mat, _ = self._get(n, x.device, x.dtype)
-        xt = _move_dim(x, dim, -1)
-        re = _move_dim(torch.matmul(xt, cos_mat), -1, dim)
-        im = _move_dim(torch.matmul(xt, sin_mat), -1, dim)
+        xt = self._move_dim(x, dim, -1)
+        re = self._move_dim(torch.matmul(xt, cos_mat), -1, dim)
+        im = self._move_dim(torch.matmul(xt, sin_mat), -1, dim)
         return re, im
 
     def irfft_from_real_imag(self, re, im, n: Optional[int] = None, dim: int = -1):
@@ -186,11 +187,11 @@ class RealDFTConverter:
         if n is None:
             n = 2 * (k_len - 1)
         cos_mat, sin_mat, inv_scale = self._get(n, re.device, re.dtype)
-        re_t = _move_dim(re, dim, -1) * inv_scale
-        im_t = _move_dim(im, dim, -1) * inv_scale
+        re_t = self._move_dim(re, dim, -1) * inv_scale
+        im_t = self._move_dim(im, dim, -1) * inv_scale
         # With sin_mat = -sin(angle), Re((re + i*im)(cos + i*sin)) = re*cos - im*sin = re*cos_mat.T + im*sin_mat.T
         out_t = torch.matmul(re_t, cos_mat.t()) + torch.matmul(im_t, sin_mat.t())
-        return _move_dim(out_t, -1, dim)
+        return self._move_dim(out_t, -1, dim)
 
 
 def patch_scnet_feature_conversion(model) -> int:

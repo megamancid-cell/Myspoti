@@ -402,14 +402,29 @@ def build_scnet_parts(
 
     # Locate the repeating dual-path layer list inside separation_net
     sep_layers = None
-    for attr_name in ("layers", "dp_layers", "blocks"):
+    for attr_name in ("layers", "dp_layers", "dp_modules", "blocks", "net"):
         candidate = getattr(sep_net, attr_name, None)
         if candidate is not None and isinstance(candidate, (nn.ModuleList, list)) and len(candidate) >= 3:
             sep_layers = list(candidate)
+            print(f"Found {len(sep_layers)} separation layers at separation_net.{attr_name}")
             break
     if sep_layers is None:
+        for child_name, child in sep_net.named_children():
+            if isinstance(child, (nn.ModuleList, nn.Sequential)) and len(child) >= 3:
+                sep_layers = list(child)
+                print(f"Found {len(sep_layers)} separation layers at separation_net.{child_name} ({type(child).__name__})")
+                break
+    if sep_layers is None:
+        for sub_name, sub in sep_net.named_modules():
+            if isinstance(sub, nn.ModuleList) and len(sub) >= 3:
+                sep_layers = list(sub)
+                print(f"Found {len(sep_layers)} separation layers at separation_net.{sub_name}")
+                break
+    if sep_layers is None:
+        children = {n: type(m).__name__ for n, m in sep_net.named_children()}
         raise RuntimeError(
-            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__})."
+            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__}). "
+            f"Children: {children}"
         )
 
     n_layers = len(sep_layers)

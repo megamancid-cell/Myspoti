@@ -120,7 +120,7 @@ workflows:
         script: |
           set -e
           python3 -m pip install --upgrade pip
-          python3 -m pip install torch coremltools
+          python3 -m pip install "torch==2.7.0" coremltools
       - name: Export and compile 5-part FP16 .mlmodelc zip (demo mode)
         script: |
           set -e

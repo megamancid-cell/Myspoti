@@ -2,41 +2,57 @@
 """
 split_export_coreml_fp16.py
 
-Export a sequential PyTorch stem-separation model into Chroma-style 5-part FP16
-CoreML bundles (part0_front.mlmodelc ... part4_layers18.mlmodelc), zip them
-with the exact folder layout expected by Retrine Fixed15's SGStageRunner, and
-print the exact byte size + SHA-256 ready to paste into SGStageModel.m.
+Export either:
+  - the real SCNet 4-stem model (https://github.com/starrytong/SCNet) split into
+    Chroma-style 5-part FP16 CoreML bundles (default --mode scnet), OR
+  - a tiny dummy 5-part pipeline self-test (--demo / --mode demo).
+
+Outputs:
+  model/part0_front.mlmodelc
+  model/part1_layers0.mlmodelc
+  model/part2_layers6.mlmodelc
+  model/part3_layers12.mlmodelc
+  model/part4_layers18.mlmodelc
+
+and prints the exact byte size + SHA-256 ready for SGStageModel.m (kStageTiers).
 
 Why split + FP16?
-  On iPhone 15 (Spotify 9.2.6), a single monolithic Float32 CoreML model
-  (separator-balanced.mlmodelc) jumps RAM from 268 MB -> 1,535 MB (+1.27 GB)
+  On iPhone 15 (6 GB RAM, Spotify 9.2.6), a single monolithic Float32 CoreML
+  model (separator-balanced.mlmodelc) jumps RAM 268 MB -> 1,535 MB (+1.27 GB)
   and runs slowly on CPU. Splitting into 5 smaller FP16 .mlmodelc parts lets
-  CoreML keep peak RAM low and offload much more cleanly to the Neural Engine.
+  CoreML keep peak RAM low and offload cleanly to the Neural Engine.
 
-Requirements (run on macOS):
-  pip install torch coremltools
-  Xcode command-line tools (for `xcrun coremlcompiler compile`)
+Requirements (macOS / Codemagic):
+  pip install "torch==2.7.0" coremltools pyyaml gdown
+  Xcode command-line tools (`xcrun coremlcompiler compile`)
 
-Usage:
-  1) Self-test the full export -> compile -> zip -> SHA-256 pipeline:
-       python3 split_export_coreml_fp16.py --demo --out-zip separator-5part-demo.zip
+Examples:
+  # Self-test pipeline:
+  python3 scripts/split_export_coreml_fp16.py --demo --out-zip out/separator-5part-demo.zip
 
-  2) Convert a real PyTorch checkpoint by editing `build_parts()` below to
-     return your 5 sequential nn.Modules and example input tensor:
-       python3 split_export_coreml_fp16.py --out-zip separator-balanced-5part.zip
+  # Export real SCNet Base (auto-clones repo & downloads official checkpoint):
+  python3 scripts/split_export_coreml_fp16.py --mode scnet --out-zip out/separator-scnet-5part-fp16.zip
+
+  # Export SCNet with a local checkpoint & repo:
+  python3 scripts/split_export_coreml_fp16.py --mode scnet \
+    --scnet-repo ./SCNet \
+    --checkpoint ./checkpoint.th \
+    --out-zip out/separator-scnet-5part-fp16.zip
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import zipfile
 from pathlib import Path
-from typing import List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 PART_NAMES = [
     "part0_front",
@@ -45,6 +61,11 @@ PART_NAMES = [
     "part3_layers12",
     "part4_layers18",
 ]
+
+DEFAULT_SCNET_REPO_URL = "https://github.com/starrytong/SCNet.git"
+# Official base SCNet checkpoint linked in starrytong/SCNet README & confirmed MIT in Issue #35
+DEFAULT_SCNET_GDRIVE_ID = "1CdEIIqsoRfHn1SJ7rccPfyYioW3BlXcW"
+DEFAULT_SCNET_SHA256 = "f8aff3bc8dd816aad392800d9d69519add719a2fbd22550af6f8cb2138d25ff5"
 
 
 def sha256_file(path: Path) -> str:
@@ -55,8 +76,10 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+# ---------------------------------------------------------------------------
+# Demo model (keeps existing --demo self-test working)
+# ---------------------------------------------------------------------------
 def build_demo_parts():
-    """Tiny 5-part spectrogram->4-stem pass-through model to verify export pipeline."""
     import torch
     import torch.nn as nn
 
@@ -86,31 +109,448 @@ def build_demo_parts():
 
     example = torch.randn(1, 4, 2049, 476, dtype=torch.float32)
     parts = [
-        (PART_NAMES[0], Front(), "spectrogram", "h0"),
-        (PART_NAMES[1], Block(), "h0", "h1"),
-        (PART_NAMES[2], Block(), "h1", "h2"),
-        (PART_NAMES[3], Block(), "h2", "h3"),
-        (PART_NAMES[4], Head(), "h3", "separated"),
+        (PART_NAMES[0], Front(), ["spectrogram"], ["h0"]),
+        (PART_NAMES[1], Block(), ["h0"], ["h1"]),
+        (PART_NAMES[2], Block(), ["h1"], ["h2"]),
+        (PART_NAMES[3], Block(), ["h2"], ["h3"]),
+        (PART_NAMES[4], Head(), ["h3"], ["separated"]),
     ]
-    return parts, example
+    return parts, {"spectrogram": example}
 
 
-def build_parts():
+# ---------------------------------------------------------------------------
+# Real-valued MatMul DFT replacement for CoreML (no complex tensors / rfft)
+# ---------------------------------------------------------------------------
+def make_dft_bases(n: int, device=None, dtype=None):
+    """Return (cos_mat [N, K], sin_mat [N, K], inv_scale [K]) for real rfft/irfft."""
+    import torch
+
+    k_len = n // 2 + 1
+    idx_n = torch.arange(n, device=device, dtype=dtype).unsqueeze(1)   # [N, 1]
+    idx_k = torch.arange(k_len, device=device, dtype=dtype).unsqueeze(0)  # [1, K]
+    angles = (2.0 * math.pi / float(n)) * (idx_n * idx_k)
+    cos_mat = torch.cos(angles)
+    sin_mat = -torch.sin(angles)
+
+    weights = torch.full((k_len,), 2.0, device=device, dtype=dtype)
+    weights[0] = 1.0
+    if n % 2 == 0:
+        weights[-1] = 1.0
+    inv_scale = weights / float(n)
+    return cos_mat, sin_mat, inv_scale
+
+
+class RealDFTConverter:
     """
-    Replace this stub with your real PyTorch stem-separation model split
-    (e.g., SCNet or HTDemucs) returning:
-      parts = [(part_name, nn_module, input_name, output_name), ...]
-      example_input = torch.Tensor matching parts[0]'s input shape
+    Replaces torch.fft.rfft / torch.fft.irfft inside SCNet's FeatureConversion
+    with pure real torch.matmul so CoreML (mlprogram / FP16 / ANE) can trace it.
     """
-    raise NotImplementedError(
-        "Edit build_parts() with your SCNet / HTDemucs checkpoint layers, "
-        "or run with --demo to verify your macOS CoreML export environment."
-    )
+
+    def __init__(self):
+        self._cache: Dict[Tuple[int, str, str], Tuple[object, object, object]] = {}
+
+    def _get(self, n: int, device, dtype):
+        key = (n, str(device), str(dtype))
+        if key not in self._cache:
+            self._cache[key] = make_dft_bases(n, device=device, dtype=dtype)
+        return self._cache[key]
+
+    def rfft_real_imag(self, x, dim: int = -1):
+        """Given real tensor x, return (real, imag) matching torch.fft.rfft(x, dim=dim)."""
+        import torch
+
+        dim = dim if dim >= 0 else x.ndim + dim
+        n = x.shape[dim]
+        cos_mat, sin_mat, _ = self._get(n, x.device, x.dtype)
+        xt = x.movedim(dim, -1)
+        re = torch.matmul(xt, cos_mat).movedim(-1, dim)
+        im = torch.matmul(xt, sin_mat).movedim(-1, dim)
+        return re, im
+
+    def irfft_from_real_imag(self, re, im, n: Optional[int] = None, dim: int = -1):
+        """Given (real, imag), return real tensor matching torch.fft.irfft(re + 1j*im, n=n, dim=dim)."""
+        import torch
+
+        dim = dim if dim >= 0 else re.ndim + dim
+        k_len = re.shape[dim]
+        if n is None:
+            n = 2 * (k_len - 1)
+        cos_mat, sin_mat, inv_scale = self._get(n, re.device, re.dtype)
+        re_t = re.movedim(dim, -1) * inv_scale
+        im_t = im.movedim(dim, -1) * inv_scale
+        # With sin_mat = -sin(angle), Re((re + i*im)(cos + i*sin)) = re*cos - im*sin = re*cos_mat.T + im*sin_mat.T
+        out_t = torch.matmul(re_t, cos_mat.t()) + torch.matmul(im_t, sin_mat.t())
+        return out_t.movedim(-1, dim)
 
 
+def patch_scnet_feature_conversion(model) -> int:
+    """
+    Replace SCNet's FeatureConversion.forward (which uses torch.fft.rfft/irfft
+    and complex tensors) with a real-valued MatMul DFT equivalent.
+    Returns number of modules patched.
+    """
+    import torch
+
+    dft = RealDFTConverter()
+    patched = 0
+
+    for mod in model.modules():
+        cls_name = mod.__class__.__name__
+        if cls_name != "FeatureConversion":
+            continue
+
+        # Support both starrytong/SCNet (`direction` / `inverse`) and MSST variants.
+        is_inverse = bool(getattr(mod, "inverse", False))
+        direction = getattr(mod, "direction", None)
+        channels = getattr(mod, "channels", None)
+
+        def make_forward(inv: bool, dir_val, ch_val):
+            def forward(x):
+                # SCNet FeatureConversion operates on [B, C, F, T] (or [B, T, C])
+                # along the time/sequence axis with rfft <-> real+imag channel concat.
+                if not inv:
+                    # time -> freq (real input -> concatenated real/imag channels)
+                    if x.ndim == 4:
+                        re, im = dft.rfft_real_imag(x, dim=-1)
+                        return torch.cat([re, im], dim=1)
+                    if x.ndim == 3:
+                        re, im = dft.rfft_real_imag(x, dim=1)
+                        return torch.cat([re, im], dim=-1)
+                    return x
+                else:
+                    # freq -> time (concatenated real/imag channels -> real output)
+                    if x.ndim == 4:
+                        half = x.shape[1] // 2
+                        re, im = x[:, :half], x[:, half:]
+                        n_out = int(getattr(mod, "_scnet_out_len", 2 * (re.shape[-1] - 1)))
+                        return dft.irfft_from_real_imag(re, im, n=n_out, dim=-1)
+                    if x.ndim == 3:
+                        half = x.shape[-1] // 2
+                        re, im = x[..., :half], x[..., half:]
+                        n_out = int(getattr(mod, "_scnet_out_len", 2 * (re.shape[1] - 1)))
+                        return dft.irfft_from_real_imag(re, im, n=n_out, dim=1)
+                    return x
+
+            return forward
+
+        mod.forward = make_forward(is_inverse, direction, channels)
+        patched += 1
+
+    return patched
+
+
+# ---------------------------------------------------------------------------
+# SCNet repo / checkpoint helpers
+# ---------------------------------------------------------------------------
+def ensure_scnet_repo(repo_dir: Path, repo_url: str) -> Path:
+    if repo_dir.exists() and (repo_dir / "scnet").is_dir():
+        print(f"Using existing SCNet repo: {repo_dir}")
+        return repo_dir
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    print(f"Cloning {repo_url} -> {repo_dir}")
+    subprocess.run(["git", "clone", "--depth", "1", repo_url, str(repo_dir)], check=True)
+    return repo_dir
+
+
+def ensure_checkpoint(
+    checkpoint_path: Optional[Path],
+    checkpoint_url: Optional[str],
+    gdrive_id: str,
+    dest_dir: Path,
+) -> Path:
+    if checkpoint_path is not None:
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+        print(f"Using local checkpoint: {checkpoint_path}")
+        return checkpoint_path
+
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_file = dest_dir / "scnet_checkpoint.th"
+    if out_file.is_file() and out_file.stat().st_size > 1_000_000:
+        print(f"Using cached checkpoint: {out_file}")
+        return out_file
+
+    if checkpoint_url:
+        print(f"Downloading checkpoint from URL: {checkpoint_url}")
+        urllib.request.urlretrieve(checkpoint_url, str(out_file))
+    else:
+        print(f"Downloading official SCNet base checkpoint (Google Drive ID: {gdrive_id})")
+        try:
+            import gdown
+        except ImportError as exc:
+            raise RuntimeError(
+                "Missing 'gdown' package for Google Drive download. "
+                "Install with `pip install gdown` or pass --checkpoint / --checkpoint-url."
+            ) from exc
+        url = f"https://drive.google.com/uc?id={gdrive_id}"
+        gdown.download(url, str(out_file), quiet=False)
+
+    if not out_file.is_file() or out_file.stat().st_size < 1_000_000:
+        raise RuntimeError(f"Checkpoint download appears invalid or empty: {out_file}")
+
+    digest = sha256_file(out_file)
+    print(f"Downloaded checkpoint SHA-256: {digest}")
+    if not checkpoint_url and gdrive_id == DEFAULT_SCNET_GDRIVE_ID and digest != DEFAULT_SCNET_SHA256:
+        print(
+            f"WARNING: Expected SHA-256 {DEFAULT_SCNET_SHA256}, got {digest}.",
+            file=sys.stderr,
+        )
+    return out_file
+
+
+def load_scnet_config(repo_dir: Path, config_path: Optional[Path]) -> dict:
+    import yaml
+
+    if config_path is None:
+        candidates = [
+            repo_dir / "conf" / "config.yaml",
+            repo_dir / "config.yaml",
+        ]
+        for c in candidates:
+            if c.is_file():
+                config_path = c
+                break
+    if config_path is None or not config_path.is_file():
+        raise FileNotFoundError(f"Could not locate SCNet config.yaml inside {repo_dir}")
+
+    print(f"Loading SCNet config: {config_path}")
+    with config_path.open("r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    return cfg
+
+
+def instantiate_scnet(repo_dir: Path, cfg: dict, ckpt_path: Path):
+    import torch
+
+    sys.path.insert(0, str(repo_dir))
+    from scnet.SCNet import SCNet  # type: ignore
+
+    model_cfg = dict(cfg.get("model", {}))
+    print(f"Instantiating SCNet with config keys: {sorted(model_cfg.keys())}")
+    model = SCNet(**model_cfg)
+
+    raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if isinstance(raw, dict):
+        if "state_dict" in raw:
+            state = raw["state_dict"]
+        elif "model" in raw and isinstance(raw["model"], dict):
+            state = raw["model"]
+        elif "best_state" in raw and isinstance(raw["best_state"], dict):
+            state = raw["best_state"]
+        else:
+            state = raw
+    else:
+        state = raw
+
+    cleaned = {}
+    for k, v in state.items():
+        if k.startswith("module."):
+            k = k[len("module."):]
+        cleaned[k] = v
+
+    missing, unexpected = model.load_state_dict(cleaned, strict=False)
+    print(f"Loaded SCNet weights: missing={len(missing)}, unexpected={len(unexpected)}")
+    if missing:
+        print(f"  Sample missing keys: {missing[:5]}")
+    if unexpected:
+        print(f"  Sample unexpected keys: {unexpected[:5]}")
+    model.eval()
+    return model, model_cfg
+
+
+def build_scnet_parts(
+    repo_dir: Path,
+    ckpt_path: Path,
+    config_path: Optional[Path],
+    freq_bins: int,
+    frames: int,
+):
+    """
+    Build 5 Chroma-style CoreML parts from a real SCNet instance.
+
+    Input tensor:  spectrogram [1, 4, freq_bins, frames] (stereo real+imag STFT)
+    Output tensor: separated   [1, 4*sources, freq_bins, frames] (4 stems * 4 ch)
+
+    Encoder skip connections are exported as named outputs of part0_front
+    (skip_0, skip_1, ...) and consumed as named inputs of part4_layers18.
+    Retrine's SGStageRunner (Fixed17) keeps only skip tensors still needed by
+    later parts inside a dictionary bag and frees them immediately after use.
+    """
+    import torch
+    import torch.nn as nn
+
+    cfg = load_scnet_config(repo_dir, config_path)
+    model, model_cfg = instantiate_scnet(repo_dir, cfg, ckpt_path)
+
+    # Probe actual encoder/decoder/separation attributes across SCNet revisions
+    encoder = getattr(model, "encoder", None)
+    decoder = getattr(model, "decoder", None)
+    sep_net = getattr(model, "separation_net", None)
+    if sep_net is None:
+        sep_net = getattr(model, "separation", None)
+
+    if encoder is None or decoder is None or sep_net is None:
+        attrs = [a for a in dir(model) if not a.startswith("_")]
+        raise RuntimeError(
+            "SCNet attribute layout did not match (expected encoder, decoder, separation_net). "
+            f"Found attributes: {attrs}"
+        )
+
+    # Patch internal rfft/irfft inside FeatureConversion layers before tracing
+    num_patched = patch_scnet_feature_conversion(sep_net)
+    print(f"Patched {num_patched} FeatureConversion module(s) with real-valued MatMul DFT.")
+
+    # Locate the repeating dual-path layer list inside separation_net
+    sep_layers = None
+    for attr_name in ("layers", "dp_layers", "blocks"):
+        candidate = getattr(sep_net, attr_name, None)
+        if candidate is not None and isinstance(candidate, (nn.ModuleList, list)) and len(candidate) >= 3:
+            sep_layers = list(candidate)
+            break
+    if sep_layers is None:
+        raise RuntimeError(
+            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__})."
+        )
+
+    n_layers = len(sep_layers)
+    c1 = max(1, n_layers // 3)
+    c2 = max(c1 + 1, (2 * n_layers) // 3)
+    chunks = [sep_layers[:c1], sep_layers[c1:c2], sep_layers[c2:]]
+    print(f"Splitting {n_layers} separation layers into chunks: {[len(c) for c in chunks]}")
+
+    # Inspect encoder forward signature using a dry-run tensor matching Retrine's STFT
+    example_spec = torch.randn(1, 4, freq_bins, frames, dtype=torch.float32)
+
+    # Run encoder step-by-step to capture exact skip count & shapes
+    with torch.no_grad():
+        x_probe = example_spec
+        if hasattr(model, "stft_channels"):
+            # Some SCNet revisions reshape [B, C, F, T] -> [B, C, F, T] directly
+            pass
+        # Probe with original model.encoder submodules
+        skip_probes: List[torch.Tensor] = []
+        lengths_probe: List[int] = []
+        if isinstance(encoder, (nn.ModuleList, list)):
+            for enc_blk in encoder:
+                res = enc_blk(x_probe)
+                if isinstance(res, tuple):
+                    x_probe = res[0]
+                    if len(res) >= 2 and isinstance(res[1], torch.Tensor):
+                        skip_probes.append(res[1])
+                    if len(res) >= 3 and isinstance(res[2], (int, torch.Tensor)):
+                        lengths_probe.append(int(res[2]) if isinstance(res[2], int) else int(res[2].item()))
+                else:
+                    x_probe = res
+                    skip_probes.append(x_probe)
+        else:
+            res = encoder(x_probe)
+            if isinstance(res, tuple):
+                x_probe = res[0]
+                if len(res) >= 2 and isinstance(res[1], (list, tuple)):
+                    skip_probes = [t for t in res[1] if isinstance(t, torch.Tensor)]
+                elif len(res) >= 2 and isinstance(res[1], torch.Tensor):
+                    skip_probes = [res[1]]
+            else:
+                x_probe = res
+
+    num_skips = len(skip_probes)
+    skip_names = [f"skip_{i}" for i in range(num_skips)]
+    print(f"Detected {num_skips} encoder skip tensor(s): {[tuple(t.shape) for t in skip_probes]}")
+    print(f"Encoder latent shape entering separation_net: {tuple(x_probe.shape)}")
+
+    # Configure real DFT inverse output length if needed inside FeatureConversion
+    latent_t = int(x_probe.shape[-1])
+    for m in sep_net.modules():
+        if m.__class__.__name__ == "FeatureConversion":
+            m._scnet_out_len = latent_t
+
+    class SCNetFront(nn.Module):
+        def __init__(self, enc_mod):
+            super().__init__()
+            self.encoder = enc_mod
+
+        def forward(self, spectrogram):
+            x = spectrogram
+            skips: List[torch.Tensor] = []
+            if isinstance(self.encoder, nn.ModuleList):
+                for blk in self.encoder:
+                    res = blk(x)
+                    if isinstance(res, tuple):
+                        x = res[0]
+                        if len(res) >= 2 and isinstance(res[1], torch.Tensor):
+                            skips.append(res[1])
+                    else:
+                        x = res
+                        skips.append(x)
+            else:
+                res = self.encoder(x)
+                if isinstance(res, tuple):
+                    x = res[0]
+                    if len(res) >= 2 and isinstance(res[1], (list, tuple)):
+                        skips = [t for t in res[1] if isinstance(t, torch.Tensor)]
+                    elif len(res) >= 2 and isinstance(res[1], torch.Tensor):
+                        skips = [res[1]]
+                else:
+                    x = res
+            return (x, *skips)
+
+    class SCNetSepChunk(nn.Module):
+        def __init__(self, layer_slice: Sequence[nn.Module]):
+            super().__init__()
+            self.layers = nn.ModuleList(layer_slice)
+
+        def forward(self, x):
+            for layer in self.layers:
+                x = layer(x)
+            return x
+
+    class SCNetDecoder(nn.Module):
+        def __init__(self, dec_mod, lengths_static: List[int], expected_skips: int):
+            super().__init__()
+            self.decoder = dec_mod
+            self.lengths_static = lengths_static
+            self.expected_skips = expected_skips
+
+        def forward(self, *args):
+            x = args[0]
+            skips = list(args[1 : 1 + self.expected_skips])
+            if isinstance(self.decoder, nn.ModuleList):
+                for i, blk in enumerate(self.decoder):
+                    skip = skips[len(skips) - 1 - i] if skips else None
+                    if skip is not None:
+                        if self.lengths_static and i < len(self.lengths_static):
+                            x = blk(x, skip, self.lengths_static[len(self.lengths_static) - 1 - i])
+                        else:
+                            x = blk(x, skip)
+                    else:
+                        x = blk(x)
+            else:
+                if skips:
+                    x = self.decoder(x, skips)
+                else:
+                    x = self.decoder(x)
+            return x
+
+    front_mod = SCNetFront(encoder).eval()
+    chunk_mods = [SCNetSepChunk(ch).eval() for ch in chunks]
+    dec_mod = SCNetDecoder(decoder, lengths_probe, num_skips).eval()
+
+    parts = [
+        (PART_NAMES[0], front_mod, ["spectrogram"], ["h0", *skip_names]),
+        (PART_NAMES[1], chunk_mods[0], ["h0"], ["h1"]),
+        (PART_NAMES[2], chunk_mods[1], ["h1"], ["h2"]),
+        (PART_NAMES[3], chunk_mods[2], ["h2"], ["h3"]),
+        (PART_NAMES[4], dec_mod, ["h3", *skip_names], ["separated"]),
+    ]
+    return parts, {"spectrogram": example_spec}
+
+
+# ---------------------------------------------------------------------------
+# Generic CoreML FP16 exporter (supports multi-input / multi-output skip bag)
+# ---------------------------------------------------------------------------
 def export_and_compile_parts(
-    parts: List[Tuple[str, object, str, str]],
-    example_input,
+    parts: List[Tuple[str, object, List[str], List[str]]],
+    initial_tensors: Dict[str, object],
     work_dir: Path,
     min_ios: str = "16.0",
 ) -> List[Path]:
@@ -128,18 +568,38 @@ def export_and_compile_parts(
     }
     target = target_map.get(min_ios, ct.target.iOS16)
 
-    cur = example_input
-    for idx, (name, module, in_name, out_name) in enumerate(parts):
-        print(f"[{idx + 1}/{len(parts)}] Tracing {name} ({in_name} -> {out_name}) shape={tuple(cur.shape)}")
+    bag: Dict[str, torch.Tensor] = dict(initial_tensors)
+
+    for idx, (name, module, in_names, out_names) in enumerate(parts):
+        in_tensors = tuple(bag[n] for n in in_names)
+        shapes_desc = ", ".join(f"{n}={tuple(t.shape)}" for n, t in zip(in_names, in_tensors))
+        print(f"[{idx + 1}/{len(parts)}] Tracing {name} ({shapes_desc}) -> {out_names}")
+
         module.eval()
         with torch.no_grad():
-            traced = torch.jit.trace(module, cur)
-            next_cur = module(cur)
+            traced = torch.jit.trace(module, in_tensors if len(in_tensors) > 1 else in_tensors[0])
+            raw_out = module(*in_tensors)
+
+        if isinstance(raw_out, tuple):
+            out_tensors = list(raw_out)
+        else:
+            out_tensors = [raw_out]
+
+        if len(out_tensors) != len(out_names):
+            raise RuntimeError(
+                f"Part {name} produced {len(out_tensors)} output tensor(s), expected {len(out_names)} ({out_names})."
+            )
+
+        for o_name, o_tensor in zip(out_names, out_tensors):
+            bag[o_name] = o_tensor
+
+        ct_inputs = [ct.TensorType(name=n, shape=t.shape) for n, t in zip(in_names, in_tensors)]
+        ct_outputs = [ct.TensorType(name=n) for n in out_names]
 
         mlmodel = ct.convert(
             traced,
-            inputs=[ct.TensorType(name=in_name, shape=cur.shape)],
-            outputs=[ct.TensorType(name=out_name)],
+            inputs=ct_inputs,
+            outputs=ct_outputs,
             convert_to="mlprogram",
             compute_precision=ct.precision.FLOAT16,
             compute_units=ct.ComputeUnit.CPU_AND_NE,
@@ -157,7 +617,6 @@ def export_and_compile_parts(
         print(f"    Compiling -> {out_mlmodelc.name}")
         subprocess.run(cmd, check=True)
         compiled_paths.append(out_mlmodelc)
-        cur = next_cur
 
     return compiled_paths
 
@@ -182,18 +641,48 @@ def package_zip(model_dir: Path, out_zip: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Export a 5-part FP16 CoreML stem model zip for Retrine.")
-    parser.add_argument("--out-zip", required=True, help="Output zip path (e.g. separator-balanced-5part.zip)")
+    parser.add_argument("--mode", default=None, choices=["demo", "scnet"], help="Export mode ('scnet' or 'demo')")
+    parser.add_argument("--demo", action="store_true", help="Alias for --mode demo")
+    parser.add_argument("--out-zip", required=True, help="Output zip path (e.g. out/separator-scnet-5part-fp16.zip)")
     parser.add_argument("--min-ios", default="16.0", choices=["16.0", "17.0", "18.0"])
-    parser.add_argument("--demo", action="store_true", help="Run with a dummy 5-part model to test the pipeline")
+    parser.add_argument("--scnet-repo", default=None, help="Path to starrytong/SCNet checkout (auto-cloned if missing)")
+    parser.add_argument("--scnet-repo-url", default=DEFAULT_SCNET_REPO_URL)
+    parser.add_argument("--config", default=None, help="Optional path to SCNet config.yaml")
+    parser.add_argument("--checkpoint", default=None, help="Optional local path to SCNet checkpoint.th")
+    parser.add_argument("--checkpoint-url", default=None, help="Optional direct HTTPS URL for checkpoint.th")
+    parser.add_argument("--gdrive-id", default=DEFAULT_SCNET_GDRIVE_ID, help="Google Drive file ID for official SCNet weights")
+    parser.add_argument("--freq-bins", type=int, default=2049, help="STFT frequency bins (default: 2049 for n_fft=4096)")
+    parser.add_argument("--frames", type=int, default=476, help="STFT time frames (default: 476)")
     args = parser.parse_args()
+
+    mode = "demo" if args.demo else (args.mode or "scnet")
 
     if sys.platform != "darwin":
         print("Warning: `xcrun coremlcompiler compile` requires macOS.", file=sys.stderr)
 
-    parts, example = build_demo_parts() if args.demo else build_parts()
     with tempfile.TemporaryDirectory(prefix="retrine_5part_") as tmp:
         work_dir = Path(tmp)
-        export_and_compile_parts(parts, example, work_dir, min_ios=args.min_ios)
+        if mode == "demo":
+            parts, init_tensors = build_demo_parts()
+        else:
+            repo_dir = Path(args.scnet_repo).resolve() if args.scnet_repo else (work_dir / "SCNet")
+            repo_dir = ensure_scnet_repo(repo_dir, args.scnet_repo_url)
+            ckpt_path = ensure_checkpoint(
+                Path(args.checkpoint).resolve() if args.checkpoint else None,
+                args.checkpoint_url,
+                args.gdrive_id,
+                work_dir / "ckpt",
+            )
+            config_path = Path(args.config).resolve() if args.config else None
+            parts, init_tensors = build_scnet_parts(
+                repo_dir=repo_dir,
+                ckpt_path=ckpt_path,
+                config_path=config_path,
+                freq_bins=args.freq_bins,
+                frames=args.frames,
+            )
+
+        export_and_compile_parts(parts, init_tensors, work_dir, min_ios=args.min_ios)
         package_zip(work_dir / "model", Path(args.out_zip).resolve())
     return 0
 

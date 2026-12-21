@@ -400,16 +400,49 @@ def build_scnet_parts(
     num_patched = patch_scnet_feature_conversion(sep_net)
     print(f"Patched {num_patched} FeatureConversion module(s) with real-valued MatMul DFT.")
 
-    # Locate the repeating dual-path layer list inside separation_net
+    # Locate the repeating dual-path layer list inside separation_net.
+    # starrytong/SCNet SeparationNet uses `dp_modules` + paired `feature_conversion`.
+    class PairedSepLayer(nn.Module):
+        def __init__(self, dp_mod, fc_mod=None):
+            super().__init__()
+            self.dp = dp_mod
+            self.fc = fc_mod
+
+        def forward(self, x):
+            x = self.dp(x)
+            if self.fc is not None:
+                x = self.fc(x)
+            return x
+
+    dp_mods = getattr(sep_net, "dp_modules", None)
+    fc_mods = getattr(sep_net, "feature_conversion", None)
     sep_layers = None
-    for attr_name in ("layers", "dp_layers", "blocks"):
-        candidate = getattr(sep_net, attr_name, None)
-        if candidate is not None and isinstance(candidate, (nn.ModuleList, list)) and len(candidate) >= 3:
-            sep_layers = list(candidate)
-            break
+    if isinstance(dp_mods, (nn.ModuleList, list)) and len(dp_mods) >= 3:
+        if isinstance(fc_mods, (nn.ModuleList, list)) and len(fc_mods) == len(dp_mods):
+            print(f"Found SeparationNet.dp_modules ({len(dp_mods)}) + feature_conversion ({len(fc_mods)}).")
+            sep_layers = [PairedSepLayer(d, f) for d, f in zip(dp_mods, fc_mods)]
+        else:
+            print(f"Found SeparationNet.dp_modules ({len(dp_mods)}).")
+            sep_layers = list(dp_mods)
+    else:
+        for attr_name in ("layers", "dp_layers", "blocks"):
+            candidate = getattr(sep_net, attr_name, None)
+            if candidate is not None and isinstance(candidate, (nn.ModuleList, list)) and len(candidate) >= 3:
+                print(f"Found SeparationNet.{attr_name} ({len(candidate)}).")
+                sep_layers = list(candidate)
+                break
+        if sep_layers is None:
+            for attr_name, child in sep_net.named_children():
+                if isinstance(child, nn.ModuleList) and len(child) >= 3:
+                    print(f"Found SeparationNet.{attr_name} ({len(child)}) via scan.")
+                    sep_layers = list(child)
+                    break
+
     if sep_layers is None:
+        attrs = [f"{k}:{type(v).__name__}" for k, v in sep_net.named_children()]
         raise RuntimeError(
-            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__})."
+            f"Could not find layer list (>=3 layers) inside separation_net ({type(sep_net).__name__}). "
+            f"Children: {attrs}"
         )
 
     n_layers = len(sep_layers)

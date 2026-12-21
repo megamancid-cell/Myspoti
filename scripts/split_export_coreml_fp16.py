@@ -546,15 +546,23 @@ def build_scnet_parts(
                     x = self.decoder(x)
             return x
 
+    # Keep SeparationNet.forward() intact so its internal channel/FeatureConversion
+    # layout (e.g. 128 -> 256 before GroupNorm) runs with exact upstream parity.
+    class SCNetSepFull(nn.Module):
+        def __init__(self, mod):
+            super().__init__()
+            self.mod = mod
+
+        def forward(self, x):
+            return self.mod(x)
+
     front_mod = SCNetFront(encoder).eval()
-    chunk_mods = [SCNetSepChunk(ch).eval() for ch in chunks]
+    sep_full = SCNetSepFull(sep_net).eval()
     dec_mod = SCNetDecoder(decoder, lengths_probe, num_skips).eval()
 
     parts = [
         (PART_NAMES[0], front_mod, ["spectrogram"], ["h0", *skip_names]),
-        (PART_NAMES[1], chunk_mods[0], ["h0"], ["h1"]),
-        (PART_NAMES[2], chunk_mods[1], ["h1"], ["h2"]),
-        (PART_NAMES[3], chunk_mods[2], ["h2"], ["h3"]),
+        (PART_NAMES[1], sep_full, ["h0"], ["h3"]),
         (PART_NAMES[4], dec_mod, ["h3", *skip_names], ["separated"]),
     ]
     return parts, {"spectrogram": example_spec}

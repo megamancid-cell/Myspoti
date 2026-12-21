@@ -89,3 +89,45 @@ workflows:
           ls -lh "$CM_BUILD_DIR/out/spotifyglass.dylib"
     artifacts:
       - out/spotifyglass.dylib
+
+  export_5part_fp16_model:
+    name: Export 5-Part FP16 CoreML Stage Model
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Locate Retrine fork sources
+        script: |
+          set -e
+          cd "$CM_BUILD_DIR"
+          if [ -f "$CM_BUILD_DIR/scripts/split_export_coreml_fp16.py" ]; then
+            SRC_ROOT="$CM_BUILD_DIR"
+          else
+            ZIP_FILE="$(find "$CM_BUILD_DIR" -maxdepth 2 -name '*Retrine*.zip' -type f | head -n 1)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$CM_BUILD_DIR" -maxdepth 2 -name '*.zip' -type f | head -n 1)"
+            fi
+            if [ -n "$ZIP_FILE" ]; then
+              unzip -oq "$ZIP_FILE" -d "$CM_BUILD_DIR/_src"
+            fi
+            FOUND="$(find "$CM_BUILD_DIR" -maxdepth 4 -path '*/scripts/split_export_coreml_fp16.py' -type f | head -n 1)"
+            SRC_ROOT="$(dirname "$(dirname "$FOUND")")"
+          fi
+          echo "Using SRC_ROOT=$SRC_ROOT"
+          echo "SRC_ROOT=$SRC_ROOT" >> "$CM_ENV"
+      - name: Install Python CoreML export tools
+        script: |
+          set -e
+          python3 -m pip install --upgrade pip
+          python3 -m pip install torch coremltools
+      - name: Export and compile 5-part FP16 .mlmodelc zip (demo mode)
+        script: |
+          set -e
+          mkdir -p "$CM_BUILD_DIR/out"
+          python3 "$SRC_ROOT/scripts/split_export_coreml_fp16.py" \
+            --demo \
+            --out-zip "$CM_BUILD_DIR/out/separator-5part-demo.zip"
+          ls -lh "$CM_BUILD_DIR/out/separator-5part-demo.zip"
+    artifacts:
+      - out/separator-5part-demo.zip

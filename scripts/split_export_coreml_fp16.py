@@ -530,26 +530,98 @@ def build_scnet_parts(
                 x = layer(x)
             return x
 
+    # Probe decoder block call convention against actual starrytong/SCNet modules
+    # (avoids TypeError: Sequential.forward() takes 2 positional arguments but 3 were given).
+    dec_modes: List[str] = []
+    if isinstance(decoder, nn.ModuleList):
+        with torch.no_grad():
+            xd = x_probe
+            for i, blk in enumerate(decoder):
+                skip = skip_probes[len(skip_probes) - 1 - i] if (skip_probes and i < len(skip_probes)) else None
+                print(f"Probing decoder[{i}] ({type(blk).__name__}) x={tuple(xd.shape)} skip={tuple(skip.shape) if skip is not None else None}")
+                if isinstance(blk, nn.Sequential):
+                    mode = None
+                    children = list(blk.children())
+                    if skip is not None and children:
+                        # Try: (1) blk[0](x, skip) then rest, (2) blk(torch.cat([x, skip], 1)),
+                        #      (3) blk(x + skip), (4) blk(x)
+                        candidates = [
+                            ("seq_first_2arg", lambda b, xx, ss: _run_seq_first_2arg(b, xx, ss)),
+                            ("seq_cat", lambda b, xx, ss: b(torch.cat([xx, ss], dim=1))),
+                            ("seq_add", lambda b, xx, ss: b(xx + ss)),
+                            ("seq_only_x", lambda b, xx, ss: b(xx)),
+                        ]
+                        def _run_seq_first_2arg(b, xx, ss):
+                            cs = list(b.children())
+                            y = cs[0](xx, ss)
+                            for c in cs[1:]:
+                                y = c(y)
+                            return y
+                        last_err = None
+                        for name, fn in candidates:
+                            try:
+                                xd_next = fn(blk, xd, skip)
+                                mode = name
+                                xd = xd_next
+                                break
+                            except Exception as e:
+                                last_err = e
+                        if mode is None:
+                            raise RuntimeError(f"Could not run decoder[{i}] ({blk}): {last_err}")
+                    else:
+                        xd = blk(xd)
+                        mode = "seq_only_x"
+                    dec_modes.append(mode)
+                else:
+                    if skip is not None:
+                        if lengths_probe and i < len(lengths_probe):
+                            try:
+                                xd = blk(xd, skip, lengths_probe[len(lengths_probe) - 1 - i])
+                                dec_modes.append("blk_3arg")
+                                continue
+                            except TypeError:
+                                pass
+                        try:
+                            xd = blk(xd, skip)
+                            dec_modes.append("blk_2arg")
+                        except TypeError:
+                            xd = blk(xd)
+                            dec_modes.append("blk_1arg")
+                    else:
+                        xd = blk(xd)
+                        dec_modes.append("blk_1arg")
+            print(f"Decoder probe OK -> modes={dec_modes}, output={tuple(xd.shape)}")
+
     class SCNetDecoder(nn.Module):
-        def __init__(self, dec_mod, lengths_static: List[int], expected_skips: int):
+        def __init__(self, dec_mod, lengths_static: List[int], expected_skips: int, modes: List[str]):
             super().__init__()
             self.decoder = dec_mod
             self.lengths_static = lengths_static
             self.expected_skips = expected_skips
+            self.modes = modes
 
         def forward(self, *args):
             x = args[0]
             skips = list(args[1 : 1 + self.expected_skips])
             if isinstance(self.decoder, nn.ModuleList):
                 for i, blk in enumerate(self.decoder):
-                    skip = skips[len(skips) - 1 - i] if skips else None
-                    if skip is not None:
-                        if self.lengths_static and i < len(self.lengths_static):
-                            x = blk(x, skip, self.lengths_static[len(self.lengths_static) - 1 - i])
-                        else:
-                            x = blk(x, skip)
-                    else:
+                    skip = skips[len(skips) - 1 - i] if (skips and i < len(skips)) else None
+                    mode = self.modes[i] if i < len(self.modes) else "blk_2arg"
+                    if mode == "seq_first_2arg" and skip is not None:
+                        cs = list(blk.children())
+                        x = cs[0](x, skip)
+                        for c in cs[1:]:
+                            x = c(x)
+                    elif mode == "seq_cat" and skip is not None:
+                        x = blk(torch.cat([x, skip], dim=1))
+                    elif mode == "seq_add" and skip is not None:
+                        x = blk(x + skip)
+                    elif mode == "seq_only_x" or mode == "blk_1arg" or skip is None:
                         x = blk(x)
+                    elif mode == "blk_3arg" and self.lengths_static and i < len(self.lengths_static):
+                        x = blk(x, skip, self.lengths_static[len(self.lengths_static) - 1 - i])
+                    else:
+                        x = blk(x, skip)
             else:
                 if skips:
                     x = self.decoder(x, skips)
@@ -569,7 +641,7 @@ def build_scnet_parts(
 
     front_mod = SCNetFront(encoder).eval()
     sep_full = SCNetSepFull(sep_net).eval()
-    dec_mod = SCNetDecoder(decoder, lengths_probe, num_skips).eval()
+    dec_mod = SCNetDecoder(decoder, lengths_probe, num_skips, dec_modes).eval()
 
     parts = [
         (PART_NAMES[0], front_mod, ["spectrogram"], ["h0", *skip_names]),

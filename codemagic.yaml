@@ -91,7 +91,7 @@ workflows:
       - out/spotifyglass.dylib
 
   export_5part_fp16_model:
-    name: Export 5-Part FP16 CoreML Stage Model
+    name: Export 5-Part FP16 CoreML SCNet Model
     max_build_duration: 60
     instance_type: mac_mini_m2
     environment:
@@ -116,18 +116,18 @@ workflows:
           fi
           echo "Using SRC_ROOT=$SRC_ROOT"
           echo "SRC_ROOT=$SRC_ROOT" >> "$CM_ENV"
-      - name: Install Python CoreML export tools
+      - name: Install Python CoreML & SCNet export tools
         script: |
           set -e
           python3 -m pip install --upgrade pip
-          python3 -m pip install "torch==2.7.0" coremltools
-      - name: Export and compile 5-part FP16 .mlmodelc zip (demo mode)
+          python3 -m pip install "torch==2.7.0" coremltools pyyaml gdown
+      - name: Export and compile real SCNet 5-part FP16 .mlmodelc zip
         script: |
           set -e
           mkdir -p "$CM_BUILD_DIR/out"
           python3 "$SRC_ROOT/scripts/split_export_coreml_fp16.py" \
-            --demo \
-            --out-zip "$CM_BUILD_DIR/out/separator-5part-demo.zip"
-          ls -lh "$CM_BUILD_DIR/out/separator-5part-demo.zip"
+            --mode scnet \
+            --out-zip "$CM_BUILD_DIR/out/separator-scnet-5part-fp16.zip"
+          ls -lh "$CM_BUILD_DIR/out/separator-scnet-5part-fp16.zip"
     artifacts:
-      - out/separator-5part-demo.zip
+      - out/separator-scnet-5part-fp16.zip

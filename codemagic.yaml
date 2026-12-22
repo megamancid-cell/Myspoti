@@ -76,8 +76,13 @@ workflows:
           set -e
           export THEOS="$CM_BUILD_DIR/theos"
           export PATH="/opt/homebrew/opt/make/libexec/gnubin:/usr/local/opt/make/libexec/gnubin:$PATH"
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup target add aarch64-apple-ios
           cd "$SRC_ROOT/tweak"
-          make -j"$(sysctl -n hw.ncpu)" CLOVER=0 WIREGUARD=0 FINALPACKAGE=1
+          make -j"$(sysctl -n hw.ncpu)" CLOVER=1 WIREGUARD=0 FINALPACKAGE=1
           mkdir -p "$CM_BUILD_DIR/out"
           DYLIB="$(find "$SRC_ROOT/tweak/.theos" -name 'spotifyglass.dylib' -type f | head -n 1)"
           if [ -z "$DYLIB" ]; then

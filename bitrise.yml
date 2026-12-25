@@ -1,0 +1,67 @@
+format_version: "13"
+default_step_lib_source: https://github.com/bitrise-io/bitrise-steplib.git
+
+app:
+  envs:
+    - THEOS: $BITRISE_SOURCE_DIR/theos
+    - WIREGUARD: "1"   # set to "0" to skip Go/libsgwg.dylib
+    - CLOVER: "1"
+    - PIXIE: "1"
+    - GO_VERSION: "1.27.4"
+
+workflows:
+  build-deb:
+    steps:
+      - git-clone@8: {}
+
+      - script@1:
+          title: Install Homebrew tools (ldid, dpkg, gnu-make)
+          inputs:
+            - content: |-
+                set -euo pipefail
+                brew install make ldid dpkg || true
+                echo "PATH=$(brew --prefix)/opt/make/libexec/gnubin:$PATH" >> "$BITRISE_ENV_PATH"
+
+      - script@1:
+          title: Install Go (pinned in WireGuard/go.mod)
+          run_if: '{{getenv "WIREGUARD" | eq "1"}}'
+          inputs:
+            - content: |-
+                set -euo pipefail
+                if ! go version 2>/dev/null | grep -q "go${GO_VERSION}"; then
+                  curl -fsSL "https://go.dev/dl/go${GO_VERSION}.darwin-arm64.tar.gz" -o /tmp/go.tar.gz
+                  rm -rf "$HOME/go-sdk"
+                  mkdir -p "$HOME/go-sdk"
+                  tar -C "$HOME/go-sdk" -xzf /tmp/go.tar.gz
+                  rm -f /tmp/go.tar.gz
+                  envman add --key PATH --value "$HOME/go-sdk/go/bin:$PATH"
+                fi
+                go version
+
+      - script@1:
+          title: Install Theos + iOS SDK
+          inputs:
+            - content: |-
+                set -euo pipefail
+                if [ ! -d "$THEOS" ]; then
+                  git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+                fi
+                mkdir -p "$THEOS/sdks"
+                if [ ! "$(ls -A "$THEOS/sdks" 2>/dev/null)" ]; then
+                  git clone --depth 1 https://github.com/theos/sdks.git /tmp/theos-sdks
+                  cp -R /tmp/theos-sdks/*.sdk "$THEOS/sdks/"
+                  rm -rf /tmp/theos-sdks
+                fi
+
+      - script@1:
+          title: Build Retrine tweak package (.deb)
+          inputs:
+            - content: |-
+                set -euo pipefail
+                export PATH="$(brew --prefix)/opt/make/libexec/gnubin:$PATH"
+                export THEOS="$BITRISE_SOURCE_DIR/theos"
+                gmake -C tweak package FINALPACKAGE=1 WIREGUARD="$WIREGUARD" CLOVER="$CLOVER" PIXIE="$PIXIE"
+                mkdir -p "$BITRISE_DEPLOY_DIR"
+                cp -v tweak/packages/*.deb "$BITRISE_DEPLOY_DIR/"
+
+      - deploy-to-bitrise-io@2: {}

@@ -104,6 +104,33 @@ jobs:
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup target add aarch64-apple-ios
+          python3 - <<'PY'
+          from pathlib import Path
+          import os
+
+          root = Path(os.environ["SRC_ROOT"])
+          header = root / "tweak/Sources/Redesigned/Lyrics/LyricsLook.h"
+          settings = root / "tweak/Sources/Redesigned/Lyrics/LyricsLookSettings.m"
+
+          header_text = header.read_text()
+          declaration = "void SGRPresentLyricsFineTuneSheet(UIViewController *presenter);\n"
+          if declaration not in header_text:
+              marker = "SGRLyricsLook SGRLyricsLookNow(void);\n"
+              if marker not in header_text:
+                  raise RuntimeError("LyricsLook.h does not contain the expected insertion point")
+              header.write_text(header_text.replace(marker, declaration + marker))
+
+          settings_text = settings.read_text()
+          settings_text = settings_text.replace(
+              "static void presentStyleSheet(UIViewController *owner) {",
+              "void SGRPresentLyricsFineTuneSheet(UIViewController *owner) {",
+          )
+          settings_text = settings_text.replace(
+              "presentStyleSheet(self)",
+              "SGRPresentLyricsFineTuneSheet(self)",
+          )
+          settings.write_text(settings_text)
+          PY
           cd "$SRC_ROOT/tweak"
           make -j"$(sysctl -n hw.ncpu)" CLOVER=1 WIREGUARD=0 FINALPACKAGE=1
           mkdir -p "$GITHUB_WORKSPACE/out"
